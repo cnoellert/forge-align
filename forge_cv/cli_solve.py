@@ -22,6 +22,22 @@ _CONTAINER_EXTS = frozenset((".mp4", ".mov", ".m4v", ".avi", ".mkv", ".mxf"))
 # can map frame_idx to the right .arx file on disk.
 _RAW_CLIP_EXTS = frozenset((".r3d",))
 
+# Mirror detection (--mirror auto). Editorial sometimes flops a shot (often
+# built as a negative-X-scale Action axis), which no similarity/affine solve
+# of the unflipped plate can match: confidence collapses and the solved
+# rotation is nonsense. When the first frame's solve is weaker than
+# MIRROR_PROBE_BELOW, also solve the horizontally flipped plate; adopt the
+# mirror if it wins by at least MIRROR_MIN_GAIN. The decision is made once,
+# on the first frame, and held for every frame so keyframes never flip-flop.
+MIRROR_PROBE_BELOW = 0.5
+MIRROR_MIN_GAIN = 0.15
+
+
+def _hflip(img):
+    """Horizontal mirror about the image centre (contiguous for OpenCV)."""
+    import numpy as np
+    return np.ascontiguousarray(img[:, ::-1])
+
 
 def _read_frame(path, frame_idx, fps=23.976, *, assume_source: str | None = None):
     """Read a frame, dispatching raw clip / container / image sequence by extension.
@@ -75,6 +91,9 @@ def main():
                         help="Source colourspace (e.g. ACEScg, ARRI LogC3)")
     parser.add_argument("--ref-cs", default="",
                         help="Reference colourspace (e.g. Rec.709 video)")
+    parser.add_argument("--mirror", default="auto", choices=["auto", "on", "off"],
+                        help="Horizontal mirror between plate and ref: auto-detect "
+                             "on the first frame, force on, or never")
     args = parser.parse_args()
 
     source_frames = [int(f) for f in args.source_frames.split(",")]
@@ -104,6 +123,8 @@ def main():
 
     results = []
     ratios_logged = False
+    mirrored = args.mirror == "on"
+    mirror_decided = args.mirror != "auto"
     for src_frame, ref_frame, action_frame in zip(
         source_frames, ref_frames, action_frames
     ):
@@ -155,11 +176,29 @@ def main():
                       f"ratio {ref_rx:.3f}x{ref_ry:.3f}", file=sys.stderr)
             ratios_logged = True
 
-        result = solve_alignment(
-            ref_img, source_img, frame_index=action_frame,
-            mode=args.mode, detector=args.detector,
-            cs_a=args.ref_cs, cs_b=args.source_cs,
-        )
+        def _solve(plate):
+            return solve_alignment(
+                ref_img, plate, frame_index=action_frame,
+                mode=args.mode, detector=args.detector,
+                cs_a=args.ref_cs, cs_b=args.source_cs,
+            )
+
+        # A horizontal flip about the plate centre leaves the centre fixed, so
+        # the position/scale/rotation conversion below is unchanged — the
+        # mirror is expressed purely as a negative Action scaling/x.
+        if mirrored:
+            result = _solve(_hflip(source_img))
+        else:
+            result = _solve(source_img)
+            if not mirror_decided:
+                mirror_decided = True
+                if result.confidence < MIRROR_PROBE_BELOW:
+                    flipped = _solve(_hflip(source_img))
+                    print(f"mirror probe: normal conf={result.confidence:.3f}, "
+                          f"mirrored conf={flipped.confidence:.3f}", file=sys.stderr)
+                    if flipped.confidence >= result.confidence + MIRROR_MIN_GAIN:
+                        mirrored = True
+                        result = flipped
 
         if result.confidence <= 0.0:
             print(json.dumps({
@@ -199,6 +238,8 @@ def main():
         # ref_res for to_flame_values is the segment ref resolution (not disk)
         ref_res = (ref_seg_w, ref_seg_h) if ref_seg_w and ref_seg_h else None
         fv = to_flame_values(result, plate_res=plate_res, output_res=output_res, ref_res=ref_res)
+        if mirrored:
+            fv["scaling/x"] = -fv["scaling/x"]
 
         results.append({
             "frame_index": action_frame,
@@ -209,6 +250,7 @@ def main():
             "scaling_x": fv["scaling/x"],
             "scaling_y": fv["scaling/y"],
             "shearing_x": fv["shearing/x"],
+            "mirrored": mirrored,
         })
 
     # Output
