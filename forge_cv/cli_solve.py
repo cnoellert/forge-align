@@ -190,7 +190,10 @@ def main():
             result = _solve(_hflip(source_img))
         else:
             result = _solve(source_img)
-            if not mirror_decided:
+            # Decide on the first frame whose normal solve is a real match: a
+            # degenerate (confidence 0) frame says nothing about orientation,
+            # and against a 0 baseline any flipped fit would "win".
+            if not mirror_decided and result.confidence > 0.0:
                 mirror_decided = True
                 if result.confidence < MIRROR_PROBE_BELOW:
                     flipped = _solve(_hflip(source_img))
@@ -201,11 +204,16 @@ def main():
                         result = flipped
 
         if result.confidence <= 0.0:
-            print(json.dumps({
-                "error": f"No match at source frame {src_frame}",
+            # Report the failure per keyframe instead of aborting the shot:
+            # the hook keeps the frames that did solve and names the rest.
+            results.append({
+                "frame_index": action_frame,
+                "source_frame": src_frame,
+                "ref_frame": ref_frame,
                 "confidence": 0.0,
-            }))
-            sys.exit(1)
+                "failed": True,
+            })
+            continue
 
         # Rescale solver output from disk pixel space → segment pixel space.
         #
@@ -243,6 +251,8 @@ def main():
 
         results.append({
             "frame_index": action_frame,
+            "source_frame": src_frame,
+            "ref_frame": ref_frame,
             "confidence": result.confidence,
             "position_x": fv["position/x"],
             "position_y": fv["position/y"],
@@ -252,6 +262,14 @@ def main():
             "shearing_x": fv["shearing/x"],
             "mirrored": mirrored,
         })
+
+    if all(r.get("failed") for r in results):
+        # Nothing matched: keep the old error contract (exit 1) for the hook.
+        print(json.dumps({
+            "error": f"No match on any of {len(results)} keyframe(s)",
+            "frames": results,
+        }))
+        sys.exit(1)
 
     # Output
     if len(results) == 1:
