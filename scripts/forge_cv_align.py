@@ -635,6 +635,9 @@ def _align_single_segment(source_seg, ref_seg, ref_info, ref_base,
 
     min_confidence = min(r["confidence"] for r in frame_results)
     _log(f"Solved: {len(frame_results)} kf, min confidence={min_confidence:.3f}")
+    if any(r.get("mirrored") for r in frame_results):
+        _log("Mirror detected: plate is horizontally flipped vs ref "
+             "(written as negative scaling/x)")
 
     if min_confidence < 0.3:
         _log(f"Skipping {source_name}: confidence {min_confidence:.1%} below threshold")
