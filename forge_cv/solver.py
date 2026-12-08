@@ -14,7 +14,33 @@ MODES = ("similarity", "affine", "homography")
 DETECTORS = ("sift", "akaze", "superpoint")
 
 
-def solve_alignment(
+# Plausible plate→ref scale ratios. A RANSAC fit can collapse onto a
+# near-zero (or exploding) scale on motion-blurred / low-texture frames while
+# still reporting a healthy inlier ratio; such a result is not a match.
+MIN_SCALE = 0.01
+MAX_SCALE = 100.0
+
+
+def _reject_degenerate(t: AffineTransform) -> AffineTransform:
+    """Return ``t``, or a zero-confidence identity if it is degenerate."""
+    vals = (t.tx, t.ty, t.rotation, t.scale_x, t.scale_y, t.shear)
+    if (not all(math.isfinite(v) for v in vals)
+            or not MIN_SCALE <= abs(t.scale_x) <= MAX_SCALE
+            or not MIN_SCALE <= abs(t.scale_y) <= MAX_SCALE):
+        return _identity_transform(t.frame_index, confidence=0.0)
+    return t
+
+
+def solve_alignment(*args, **kwargs) -> AffineTransform:
+    """Compute the transform that maps frame_b onto frame_a.
+
+    See :func:`_solve_alignment` for arguments. Degenerate fits (scale outside
+    [MIN_SCALE, MAX_SCALE] or non-finite values) come back with confidence 0.
+    """
+    return _reject_degenerate(_solve_alignment(*args, **kwargs))
+
+
+def _solve_alignment(
     frame_a: np.ndarray,
     frame_b: np.ndarray,
     frame_index: int = 0,

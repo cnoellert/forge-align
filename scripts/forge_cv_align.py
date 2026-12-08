@@ -260,6 +260,7 @@ def _cv_align_dispatch(selection):
                     ref_fps_ratio=ref_fps_ratio,
                     ref_fps=ref_fps or 23.976,
                     round_half=round_half,
+                    min_confidence=settings["min_confidence"],
                 )
                 results_summary.append((source_name, result))
             except Exception:
@@ -274,9 +275,14 @@ def _cv_align_dispatch(selection):
                 msg += f"{name}: {result}\n"
             else:
                 kf_count = result.get("keyframes", 1)
+                total = result.get("total", kf_count)
                 conf = result.get("min_confidence", 0)
                 scale = result.get("first_scale", 0)
-                msg += f"{name}: {kf_count} kf, scale={scale:.1f}%, conf={conf:.0%}\n"
+                mirror = ", mirrored" if result.get("mirrored") else ""
+                msg += (f"{name}: {kf_count}/{total} kf, scale={scale:.1f}%, "
+                        f"conf={conf:.0%}{mirror}\n")
+                if result.get("dropped"):
+                    msg += "    dropped: " + "; ".join(result["dropped"]) + "\n"
 
         flame.messages.show_in_dialog(
             title="FORGE CV Align",
@@ -408,6 +414,13 @@ def _show_cv_align_dialog(segments, default_ref_idx):
 
     frames_combo.currentIndexChanged.connect(_on_frames_changed)
 
+    # ── Min confidence: keyframes below this are dropped (and reported) ──
+    conf_spin = QSpinBox()
+    conf_spin.setRange(1, 100)
+    conf_spin.setValue(30)
+    conf_spin.setSuffix(" %")
+    layout.addLayout(_field_row("Min Confidence", conf_spin))
+
     # ── Round to 0.5 checkbox ──
     from PySide6.QtWidgets import QCheckBox
     round_cb = QCheckBox("Round values to nearest 0.5")
@@ -465,6 +478,7 @@ def _show_cv_align_dialog(segments, default_ref_idx):
         "solve_frames": frames_map[frames_combo.currentIndex()],
         "every_n":      n_spin.value() if frames_combo.currentIndex() == 2 else 1,
         "round_half":   round_cb.isChecked(),
+        "min_confidence": conf_spin.value() / 100.0,
     }
 
 
@@ -474,7 +488,8 @@ def _show_cv_align_dialog(segments, default_ref_idx):
 
 def _align_single_segment(source_seg, ref_seg, ref_info, ref_base,
                           out_w, out_h, detector, mode, solve_frames, every_n,
-                          ref_fps_ratio=1.0, ref_fps=23.976, round_half=False):
+                          ref_fps_ratio=1.0, ref_fps=23.976, round_half=False,
+                          min_confidence=0.3):
     """Align a single source segment to the reference. Returns summary dict."""
 
     source_info = _get_segment_info(source_seg)
@@ -633,19 +648,29 @@ def _align_single_segment(source_seg, ref_seg, ref_info, ref_base,
     else:
         frame_results = [solve_result]
 
-    min_confidence = min(r["confidence"] for r in frame_results)
-    _log(f"Solved: {len(frame_results)} kf, min confidence={min_confidence:.3f}")
+    for r in frame_results:
+        _log(f"  kf {r.get('frame_index', 1)}: src {r.get('source_frame', '?')} "
+             f"ref {r.get('ref_frame', '?')} "
+             + ("FAILED (no match)" if r.get("failed")
+                else f"conf={r['confidence']:.3f}"))
     if any(r.get("mirrored") for r in frame_results):
         _log("Mirror detected: plate is horizontally flipped vs ref "
              "(written as negative scaling/x)")
 
-    if min_confidence < 0.3:
-        _log(f"Skipping {source_name}: confidence {min_confidence:.1%} below threshold")
-        return f"Skipped (confidence {min_confidence:.0%})"
+    kept, dropped = _partition_keyframes(frame_results, min_confidence)
+    total = len(frame_results)
+    for d in dropped:
+        _log(f"Dropped {d}")
+    if not kept:
+        _log(f"Skipping {source_name}: no keyframe reached {min_confidence:.0%}")
+        return f"Skipped: all {total} kf below {min_confidence:.0%} — " + "; ".join(dropped)
+
+    kept_min = min(r["confidence"] for r in kept)
+    _log(f"Keeping {len(kept)}/{total} kf, min confidence={kept_min:.3f}")
 
     # Build flame_values list
     flame_values_list = []
-    for r in frame_results:
+    for r in kept:
         flame_values_list.append({
             "frame_index": r.get("frame_index", 1),
             "position/x": r["position_x"],
@@ -673,10 +698,34 @@ def _align_single_segment(source_seg, ref_seg, ref_info, ref_base,
         shutil.rmtree(temp_dir, ignore_errors=True)
 
     return {
-        "keyframes": len(frame_results),
-        "min_confidence": min_confidence,
-        "first_scale": frame_results[0]["scaling_x"],
+        "keyframes": len(kept),
+        "total": total,
+        "dropped": dropped,
+        "min_confidence": kept_min,
+        "first_scale": kept[0]["scaling_x"],
+        "mirrored": any(r.get("mirrored") for r in kept),
     }
+
+
+def _partition_keyframes(frame_results, min_confidence):
+    """Split solver keyframes into (kept, dropped-descriptions).
+
+    A keyframe is kept when it solved (not ``failed``) and reached
+    ``min_confidence``. Dropped ones are described for the artist, naming the
+    first / last keyframe of the shot explicitly since cut points are where a
+    solve most often breaks (blur, dissolves, neighbouring shot).
+    """
+    kept, dropped = [], []
+    n = len(frame_results)
+    for i, r in enumerate(frame_results):
+        if not r.get("failed") and r["confidence"] >= min_confidence:
+            kept.append(r)
+            continue
+        where = ("only " if n == 1 else "first " if i == 0
+                 else "last " if i == n - 1 else "")
+        why = "no match" if r.get("failed") else f"conf {r['confidence']:.0%}"
+        dropped.append(f"{where}kf {r.get('frame_index', i + 1)} ({why})")
+    return kept, dropped
 
 
 # ---------------------------------------------------------------------------
@@ -905,6 +954,15 @@ def _run_cv_solve(source_info, ref_info, source_frames, ref_frames,
     stderr = proc.stderr.decode("utf-8", errors="replace")
 
     if proc.returncode != 0:
+        # "No match on any keyframe" still carries per-frame results: hand
+        # them back so the summary can name which keyframes failed.
+        try:
+            failed = json.loads(stdout.strip())
+        except (json.JSONDecodeError, ValueError):
+            failed = None
+        if isinstance(failed, dict) and failed.get("frames"):
+            _log(f"CV solve: {failed.get('error', 'no match')}")
+            return {"frames": failed["frames"]}
         _log(f"CV solve failed (exit {proc.returncode})")
         if stderr:
             _log(f"  stderr: {stderr[-500:]}")
