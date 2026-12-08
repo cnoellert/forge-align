@@ -352,7 +352,8 @@ def _show_cv_align_dialog(segments, default_ref_idx):
     layout.addWidget(header)
 
     seg_count = len(segments) - 1
-    subtitle = QLabel(f"{seg_count} plate{'s' if seg_count != 1 else ''} → reference")
+    subtitle = QLabel(f"{seg_count} plate{'s' if seg_count != 1 else ''} → reference\n"
+                      "Replaces any existing Action on the plate segments.")
     subtitle.setStyleSheet("color: #888; font-size: 11px;")
     layout.addWidget(subtitle)
 
@@ -989,26 +990,50 @@ def _run_cv_solve(source_info, ref_info, source_frames, ref_frames,
 # Action effect application (MUST run on main thread)
 # ---------------------------------------------------------------------------
 
+def _replace_action_effect(source_seg):
+    """Give the segment exactly one fresh Action, replacing any existing ones.
+
+    CV Align overwrites: the solve is the whole plate→ref transform, so any
+    manual transform left on another axis of an old Action would stack on top
+    of it (e.g. a hand-built mirror on axis2). Every existing Action is
+    deleted and one default Action is created where the first one sat in the
+    effect stack (or at Flame's default position if there was none).
+    """
+    import flame
+
+    seg_name = source_seg.name.get_value()
+    types = [e.type for e in source_seg.effects]
+    after = ""
+    if "Action" in types:
+        i = types.index("Action")
+        after = types[i - 1] if i > 0 else ""
+        for e in [e for e in source_seg.effects if e.type == "Action"]:
+            if not flame.delete(e, confirm=False):
+                raise RuntimeError(f"Could not delete existing Action on {seg_name}")
+        _log(f"Removed {types.count('Action')} existing Action effect(s) on {seg_name}")
+
+    if after:
+        try:
+            source_seg.create_effect("Action", after)
+        except TypeError:  # hosts without after_effect_type
+            source_seg.create_effect("Action")
+    else:
+        source_seg.create_effect("Action")
+    _log(f"Created Action effect on {seg_name}"
+         + (f" (after {after})" if after else ""))
+
+    for e in source_seg.effects:
+        if e.type == "Action":
+            return e
+    return None
+
+
 def _apply_action_effect(source_seg, flame_values_list, temp_dir):
-    """Create Action effect, inject CV keyframes, load back."""
+    """Replace the segment's Action with a fresh one, inject CV keyframes, load back."""
     import json
     import subprocess
 
-    # Use existing Action effect or create a new one
-    efx = None
-    for e in source_seg.effects:
-        if e.type == "Action":
-            efx = e
-            _log(f"Reusing existing Action effect on {source_seg.name.get_value()}")
-            break
-
-    if efx is None:
-        source_seg.create_effect("Action")
-        for e in source_seg.effects:
-            if e.type == "Action":
-                efx = e
-                break
-        _log(f"Created Action effect on {source_seg.name.get_value()}")
+    efx = _replace_action_effect(source_seg)
 
     if efx is None:
         raise RuntimeError("Action effect not found after creation")

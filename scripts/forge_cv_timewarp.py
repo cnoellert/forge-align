@@ -43,14 +43,13 @@ def _resolve_forge_python():
                             return p
         except Exception:
             pass
-    for candidate in [
-        os.path.expanduser("~/miniconda3/envs/forgeTest/bin/python"),
-        os.path.expanduser("~/miniconda3/envs/forge/bin/python"),
-        os.path.expanduser("~/anaconda3/envs/forge/bin/python"),
-    ]:
-        if os.path.exists(candidate):
-            return candidate
-    return os.path.expanduser("~/miniconda3/envs/forge/bin/python")
+    # Same fallback order as forge_cv_align (install.sh default env: forge-cv)
+    for env_name in ("forge-cv", "forge"):
+        for base in ("~/miniconda3", "~/anaconda3"):
+            candidate = os.path.expanduser(f"{base}/envs/{env_name}/bin/python")
+            if os.path.exists(candidate):
+                return candidate
+    return os.path.expanduser("~/miniconda3/envs/forge-cv/bin/python")
 
 
 _FORGE_PYTHON = _resolve_forge_python()
@@ -92,7 +91,8 @@ def _scope_timewarp_match(selection):
     import flame
     if not selection:
         return False
-    segments = [s for s in selection if isinstance(s, flame.PySegment)]
+    segments = [s for s in selection if isinstance(s, flame.PySegment)
+                and s.source_width and s.source_height]
     return len(segments) >= 2
 
 
@@ -103,7 +103,10 @@ def _scope_timewarp_match(selection):
 def _timewarp_match_dispatch(selection):
     import flame
     try:
-        segments = [s for s in selection if isinstance(s, flame.PySegment)]
+        # Drop audio segments (0x0): selecting a video segment also selects
+        # its linked audio, which would break the "exactly 2" check.
+        segments = [s for s in selection if isinstance(s, flame.PySegment)
+                    and s.source_width and s.source_height]
         if len(segments) != 2:
             flame.messages.show_in_dialog(
                 title="FORGE CV Timewarp Match",
