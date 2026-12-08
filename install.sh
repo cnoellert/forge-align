@@ -20,6 +20,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HOOK_NAME="forge_cv_align"
 HOOK_SOURCE="$SCRIPT_DIR/scripts/forge_cv_align.py"
+# Every hook module shipped into the deploy dir (Flame scans it recursively).
+HOOK_FILES=("forge_cv_align.py" "forge_cv_timewarp.py")
 DEFAULT_ENV="forge-cv"
 CONFIG_DIR="$HOME/.forge"
 CONFIG_FILE="$CONFIG_DIR/config.yaml"
@@ -393,23 +395,27 @@ else
             fi
         fi
 
-        # Copy hook
-        if cp "$HOOK_SOURCE" "$dest/forge_cv_align.py" 2>/dev/null || \
-           sudo cp "$HOOK_SOURCE" "$dest/forge_cv_align.py" 2>/dev/null; then
-
-            # Clear pycache at target
-            find "$dest" -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
-
-            # Verify file matches source
-            if diff -q "$HOOK_SOURCE" "$dest/forge_cv_align.py" &>/dev/null; then
-                ok "$dest"
-                DEPLOY_OK=$((DEPLOY_OK + 1))
-            else
-                err "$dest — file mismatch after copy!"
-                DEPLOY_FAIL=$((DEPLOY_FAIL + 1))
+        # Copy every hook module, then verify each against its source
+        target_ok="yes"
+        for hook_file in "${HOOK_FILES[@]}"; do
+            src="$SCRIPT_DIR/scripts/$hook_file"
+            if ! { cp "$src" "$dest/$hook_file" 2>/dev/null || \
+                   sudo cp "$src" "$dest/$hook_file" 2>/dev/null; }; then
+                err "$dest/$hook_file — copy failed (permission denied?)"
+                target_ok=""
+            elif ! diff -q "$src" "$dest/$hook_file" &>/dev/null; then
+                err "$dest/$hook_file — file mismatch after copy!"
+                target_ok=""
             fi
+        done
+
+        # Clear pycache at target
+        find "$dest" -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
+
+        if [[ -n "$target_ok" ]]; then
+            ok "$dest (${HOOK_FILES[*]})"
+            DEPLOY_OK=$((DEPLOY_OK + 1))
         else
-            err "$dest — copy failed (permission denied?)"
             DEPLOY_FAIL=$((DEPLOY_FAIL + 1))
         fi
     done
@@ -440,7 +446,7 @@ echo ""
 echo "  Option A — Restart Flame (safest)"
 echo ""
 echo "  Option B — Evict cached module via bridge:"
-echo "    import sys; [sys.modules.pop(k) for k in list(sys.modules) if 'forge_cv_align' in k]"
+echo "    import sys; [sys.modules.pop(k) for k in list(sys.modules) if k.startswith(('forge_cv_align', 'forge_cv_timewarp'))]"
 echo "    Then: Rescan Python Hooks"
 echo ""
 
