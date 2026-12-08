@@ -21,7 +21,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HOOK_NAME="forge_cv_align"
 HOOK_SOURCE="$SCRIPT_DIR/scripts/forge_cv_align.py"
 # Every hook module shipped into the deploy dir (Flame scans it recursively).
-HOOK_FILES=("forge_cv_align.py" "forge_cv_timewarp.py")
+HOOK_FILES=("forge_cv_align.py")
+# Hook modules that must NOT be live in a deploy dir. forge_cv_timewarp.py
+# depends on the gitignored temporal-matching WIP (cli_temporal etc.), so a
+# deployed copy is a menu item that fails everywhere but a dev machine.
+RETIRED_HOOK_FILES=("forge_cv_timewarp.py")
 DEFAULT_ENV="forge-cv"
 CONFIG_DIR="$HOME/.forge"
 CONFIG_FILE="$CONFIG_DIR/config.yaml"
@@ -406,6 +410,19 @@ else
             elif ! diff -q "$src" "$dest/$hook_file" &>/dev/null; then
                 err "$dest/$hook_file — file mismatch after copy!"
                 target_ok=""
+            fi
+        done
+
+        # Remove retired hook modules left by earlier deploys
+        for hook_file in "${RETIRED_HOOK_FILES[@]}"; do
+            if [[ -e "$dest/$hook_file" ]]; then
+                rm -f "$dest/$hook_file" 2>/dev/null || sudo rm -f "$dest/$hook_file" 2>/dev/null || true
+                if [[ -e "$dest/$hook_file" ]]; then
+                    err "$dest/$hook_file — could not remove retired hook"
+                    target_ok=""
+                else
+                    info "Removed retired $dest/$hook_file"
+                fi
             fi
         done
 
