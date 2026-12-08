@@ -302,6 +302,13 @@ def _first_disk_frame(file_path):
     return None
 
 
+def _disk_frame_range(file_path):
+    """(first, last) on-disk frames from a 2027.2+ ``[1001-1010]`` path, or None."""
+    import re
+    m = re.search(r'\[(\d+)\s*-\s*(\d+)\]', os.path.basename(file_path))
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
 def _get_segment_info(seg):
     """Extract timing and media info from a segment."""
     timewarp = None
@@ -383,30 +390,56 @@ def _run_timewarp_match(source_seg, ref_seg, settings):
     # 1-based segment frame numbers (what set_timing expects)
     seg_frames = [r - rec_in + 1 for r in sample_records]
 
-    # Predicted on-disk source frames from existing TW curve
-    src_start = src_in - frame_offset
-    src_end   = src_out - frame_offset
-
+    # Predicted on-disk source frames from the existing TW curve.
+    # get_timing() only works in Timing mode and get_speed_timing() only in
+    # Speed mode (each raises RuntimeError otherwise); both return a 1-based
+    # value from source start including handles.
     src_head = source_info["head"]
+    tw_mode = str(getattr(tw, "mode", "")).strip("'")
     predicted_disk = []
     for sf in seg_frames:
         try:
-            timing_val = tw.get_timing(float(sf))
-            # timing_val is 1-based from source start (including handles)
-            on_disk = int(src_in - src_head + (timing_val - 1.0) - frame_offset)
+            if tw_mode == "Speed":
+                timing_val = tw.get_speed_timing(float(sf))
+            else:
+                timing_val = tw.get_timing(float(sf))
+            predicted_disk.append(
+                int(src_in - src_head + (timing_val - 1.0) - frame_offset))
         except RuntimeError:
-            # Timewarp is in Speed or Duration mode — fall back to linear mapping
-            t = (sf - 1) / max(1, len(seg_frames) - 1)
-            on_disk = int(round(src_start + t * (src_end - src_start)))
-        on_disk = max(src_start, min(src_end, on_disk))
-        predicted_disk.append(on_disk)
+            predicted_disk.append(None)  # e.g. Duration mode: filled in below
+
+    # Search range = media on disk. On a retimed segment source_in/out do NOT
+    # bound what the curve reads (MAK_040: src range ends 1050, curve reads
+    # 1074), so prefer the file's own range (2027.2+ bracket path); otherwise
+    # widen the segment range to cover every prediction rather than clamping.
+    disk_range = _disk_frame_range(source_info["file_path"])
+    if disk_range:
+        src_start, src_end = disk_range
+    else:
+        known = [d for d in predicted_disk if d is not None]
+        src_start = min([src_in - frame_offset] + known)
+        src_end   = max([src_out - frame_offset] + known)
+    for k, d in enumerate(predicted_disk):
+        if d is None:  # no curve: linear across the segment's source range
+            t = k / max(1, len(predicted_disk) - 1)
+            lo, hi = src_in - frame_offset, src_out - frame_offset
+            d = int(round(lo + t * (hi - lo)))
+        predicted_disk[k] = max(src_start, min(src_end, d))
+    _log(f"timewarp mode={tw_mode}, disk range "
+         f"{'from file' if disk_range else 'from segment'}")
 
     # Ref container frames (0-based for ffmpeg select)
-    ref_head  = ref_seg.head if hasattr(ref_seg, "head") else 0
+    try:
+        ref_head = int(ref_seg.head)
+    except (ValueError, TypeError, OverflowError):  # 'infinite' etc.
+        ref_head = 0
     ref_frames_0based = [ref_head + (r - ref_rec_in) for r in sample_records]
 
     # source_offset: maps on-disk frame → 1-based timing value
-    source_offset = (src_in - 1) - frame_offset
+    # (cli_temporal: timing = disk - source_offset). Exact inverse of the
+    # prediction above, disk = src_in - head + (timing - 1) - frame_offset;
+    # omitting head shifted every written key by `head` frames.
+    source_offset = (src_in - src_head - 1) - frame_offset
 
     _log(f"source disk range [{src_start}, {src_end}], "
          f"{len(seg_frames)} sample points, window=±{search_window}")
