@@ -187,7 +187,12 @@ def _cv_align_dispatch(selection):
     import flame
 
     try:
-        segments = [s for s in selection if isinstance(s, flame.PySegment)]
+        # Drop audio segments (0x0). Selecting a video segment also selects its
+        # linked audio, and a 0x0 segment would win the smallest-res ref pick
+        # and then fail create_effect("Action") as a "source".
+        segments = [s for s in selection
+                    if isinstance(s, flame.PySegment)
+                    and s.source_width and s.source_height]
         if len(segments) < 2:
             flame.messages.show_in_dialog(
                 title="FORGE CV Align",
@@ -710,6 +715,23 @@ def _raw_backend_available(ext):
     return False, f"no forge-io backend for {ext}"
 
 
+def _first_disk_frame(file_path):
+    """First on-disk frame number of a sequence path, or None.
+
+    Flame <= 2027.1 returns the literal first frame (``plate.1001.exr``);
+    2027.2+ returns the range (``plate.[1001-1010].exr``). Both mean the same
+    thing — the range's left bound is the first frame on disk.
+    """
+    name = os.path.basename(file_path)
+    m = re.search(r'\[(\d+)(?=[-,\]])', name)
+    if m:
+        return int(m.group(1))
+    m = re.match(r'^(.*?)(\d+)(\.\w+)$', name)
+    if m:
+        return int(m.group(2))
+    return None
+
+
 def _get_segment_info(seg):
     """Extract media info from a segment."""
     timewarp = None
@@ -748,9 +770,8 @@ def _get_segment_info(seg):
         # to frame_offset.
         frame_offset = 0
         container_fps = 0.0
-        m = re.match(r'^(.*?)(\d+)(\.\w+)$', os.path.basename(file_path))
-        if m:
-            disk_first = int(m.group(2))
+        disk_first = _first_disk_frame(file_path)
+        if disk_first is not None:
             frame_offset = src_in - (disk_first + head)
 
     # Get colourspace from Flame
