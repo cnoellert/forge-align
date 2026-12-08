@@ -281,6 +281,24 @@ def _show_timewarp_dialog(source_seg, ref_seg):
 # Core match logic
 # ---------------------------------------------------------------------------
 
+def _first_disk_frame(file_path):
+    """First on-disk frame number of a sequence path, or None.
+
+    Flame <= 2027.1 returns the literal first frame (``plate.1001.exr``);
+    2027.2+ returns the range (``plate.[1001-1010].exr``). Both mean the same
+    thing — the range's left bound is the first frame on disk.
+    """
+    import re
+    name = os.path.basename(file_path)
+    m = re.search(r'\[(\d+)(?=[-,\]])', name)
+    if m:
+        return int(m.group(1))
+    m = re.match(r'^(.*?)(\d+)(\.\w+)$', name)
+    if m:
+        return int(m.group(2))
+    return None
+
+
 def _get_segment_info(seg):
     """Extract timing and media info from a segment."""
     timewarp = None
@@ -289,13 +307,11 @@ def _get_segment_info(seg):
             timewarp = e
             break
 
-    import re
     frame_offset = 0
     file_path = str(seg.file_path)
     src_in = seg.source_in.frame
-    m = re.match(r'^(.*?)(\d+)(\.\w+)$', os.path.basename(file_path))
-    if m:
-        disk_first = int(m.group(2))
+    disk_first = _first_disk_frame(file_path)
+    if disk_first is not None:
         try:
             _head = int(seg.head)
         except (ValueError, TypeError, OverflowError):
